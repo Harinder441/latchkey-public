@@ -9,6 +9,11 @@ if (args.includes('--help') || args.includes('-h')) {
 }
 const paths = args.filter((arg) => !arg.startsWith('--'));
 const roots = paths.length ? paths : [join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'projects')];
-const result = await scanPaths(roots);
-process.stdout.write(formatReport(result, { summary: args.includes('--summary') }));
-process.exitCode = result.hits.length ? 1 : 0;
+try {
+  const result = await scanPaths(roots);
+  process.stdout.write(formatReport(result, { summary: args.includes('--summary') }));
+  process.exitCode = result.hits.length ? 1 : 0;
+} catch (error) {
+  console.error(`latchkey scan: ${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 2;
+}

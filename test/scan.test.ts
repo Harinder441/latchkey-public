@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, expect, test } from 'vitest';
@@ -80,5 +80,35 @@ test('report lists masked hits, and --summary prints only counts per provider', 
   expect(summary).not.toContain(file);
   expect(summary).not.toContain('…');
   expect(summary).toMatch(/GitHub token\s+1/);
-  expect(formatReport({ files: 0, lines: 0, hits: [] })).toBe('latchkey scan · 0 files · 0 lines · 0 hits · nothing leaves this machine\n');
+  expect(formatReport({ files: 0, lines: 0, hits: [], distinct: 0 })).toBe('latchkey scan · 0 files · 0 lines · 0 hits (0 distinct) · nothing leaves this machine\n');
+});
+
+test('finds base64 wrapped at 76 columns, with real or JSON-escaped newlines', () => {
+  const env = `SUPABASE_URL=https://db.sample.test\nNOTE=${body(60)}\nGITHUB=${fake.github}\n`;
+  const wrapped = Buffer.from(env).toString('base64').match(/.{1,76}/g)!;
+  expect(scanLine(JSON.stringify({ out: wrapped.join('\n') })).map((h) => [h.provider, h.encoding])).toEqual([['GitHub token', 'base64']]);
+  expect(scanLine(wrapped.join('\n')).map((h) => h.provider)).toContain('GitHub token');
+});
+
+test('finds keys without a known prefix when assigned to a key-like name, skipping references', () => {
+  const value = body(32, '0123456789abcdef');
+  expect(scanLine(`ZYTE_API_KEY=${value}`)).toEqual([{ provider: 'Key or password assignment', encoding: 'raw', masked: mask(value) }]);
+  expect(scanLine(`DB_PASSWORD: "${body(14)}"`).map((h) => h.provider)).toEqual(['Key or password assignment']);
+  expect(scanLine('API_TOKEN=$API_TOKEN SECRET=${SECRET} SESSION_SECRET: required(\'SESSION_SECRET\') X_TOKEN=<token>')).toEqual([]);
+});
+
+test('word boundaries and passwords with a slash', () => {
+  expect(scanLine(`class="foo-sk-${body(24)}"`)).toEqual([]);
+  const slashed = ['postgres://app:', body(8), '/', body(8), '@db.sample.test:5432'].join('');
+  expect(scanLine(slashed)).toEqual([{ provider: 'Database URL with password', encoding: 'raw', masked: mask(slashed) }]);
+});
+
+test('counts distinct keys, follows symlinked files and refuses a missing path', async () => {
+  const sub = join(dir, 'distinct');
+  mkdirSync(sub, { recursive: true });
+  writeFileSync(join(sub, 'a.jsonl'), [fake.github, fake.github, fake.aws].map((s) => JSON.stringify({ s })).join('\n'));
+  symlinkSync(join(sub, 'a.jsonl'), join(sub, 'link.jsonl'));
+  const result = await scanPaths([sub]);
+  expect([result.files, result.hits.length, result.distinct]).toEqual([2, 6, 2]);
+  await expect(scanPaths([join(dir, 'nope')])).rejects.toThrow('not found');
 });

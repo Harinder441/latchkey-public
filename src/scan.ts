@@ -1,17 +1,18 @@
-import { createReadStream, readdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 export type Encoding = 'raw' | 'base64' | 'url';
 export interface Hit { file: string; line: number; provider: string; encoding: Encoding; masked: string }
-export interface ScanResult { files: number; lines: number; hits: Hit[] }
+export interface ScanResult { files: number; lines: number; hits: Hit[]; distinct: number }
 
 interface Pattern { provider: string; re: RegExp; group?: number }
 
 // Order = priority: an earlier pattern wins when two matches overlap.
 export const PATTERNS: Pattern[] = [
-  { provider: 'Anthropic API key', re: /\bsk-ant-[a-z]+\d*-[A-Za-z0-9_-]{20,}/g },
-  { provider: 'OpenAI API key', re: /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}/g },
+  { provider: 'Anthropic API key', re: /(?<![\w-])sk-ant-[a-z]+\d*-[A-Za-z0-9_-]{20,}/g },
+  { provider: 'OpenAI API key', re: /(?<![\w-])sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}/g },
   { provider: 'GitHub token', re: /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})/g },
   { provider: 'AWS access key id', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
   { provider: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{35}/g },
@@ -30,9 +31,10 @@ export const PATTERNS: Pattern[] = [
   { provider: 'Telegram bot token', re: /\b\d{8,10}:AA[A-Za-z0-9_-]{33}/g },
   { provider: 'latchkey client key', re: /\blk_[a-z0-9-]{1,40}_[A-Za-z0-9_-]{43}/g },
   { provider: 'Private key', re: /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----[A-Za-z0-9+/=\s\\n]{20,}/g },
-  { provider: 'Database URL with password', re: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqps?):\/\/[^:\s/@'"]+:[^@\s/'"]+@[^\s/'"]+/g },
+  { provider: 'Database URL with password', re: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqps?):\/\/[^:\s/@'"]+:[^@\s'"]+@[^\s/'"]+/g },
   { provider: 'JWT', re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g },
   { provider: 'Bearer token', re: /\bBearer\s+([A-Za-z0-9._~+/-]{24,}=*)/g, group: 1 },
+  { provider: 'Key or password assignment', re: /\b[A-Z][A-Z0-9_]*(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS_KEY)[A-Z0-9_]*\s*[=:]\s*["']?([^\s"'\\$<{(][^\s"'\\]{11,})/g, group: 1 },
 ];
 
 const PLACEHOLDER = /example|your[_-]?(?:api[_-]?)?(?:key|token|secret)|:(?:password|pass|secret|changeme)@|(.)\1{7,}|\*{3,}|\.\.\.|…/i;
@@ -51,9 +53,42 @@ function printable(buf: Buffer): boolean {
   return ok / head.length >= 0.95;
 }
 
+const B64_LINE = /^[A-Za-z0-9+/]{76}$/;
+const B64_CHAR = /[A-Za-z0-9+/]/;
+
+// `base64` wraps at 76 columns; join the wrapped lines (real or JSON-escaped newlines) back into one blob.
+function wrappedBlobs(text: string): string[] {
+  if (!text.includes('\n') && !text.includes('\\n')) return [];
+  const out: string[] = [];
+  let blob = '';
+  for (const part of text.split(/\\r|\\n|\r|\n/)) {
+    if (!part) continue;
+    if (blob) {
+      if (B64_LINE.test(part)) {
+        blob += part;
+        continue;
+      }
+      blob += /^[A-Za-z0-9+/]*={0,2}/.exec(part)?.[0] ?? '';
+      out.push(blob);
+      blob = '';
+    }
+    if (part.length >= 76 && B64_LINE.test(part.slice(-76))) {
+      let i = part.length - 76;
+      while (i > 0 && B64_CHAR.test(part[i - 1]!)) i--;
+      blob = part.slice(i);
+    }
+  }
+  if (blob) out.push(blob);
+  return out.filter((b) => b.length > 76);
+}
+
+function base64Runs(text: string): string[] {
+  return [...(text.match(/[A-Za-z0-9+/_-]{24,}={0,2}/g) ?? []), ...wrappedBlobs(text)];
+}
+
 function decoded(text: string): Array<{ text: string; encoding: Encoding }> {
   const out: Array<{ text: string; encoding: Encoding }> = [];
-  for (const run of text.match(/[A-Za-z0-9+/_-]{24,}={0,2}/g) ?? []) {
+  for (const run of base64Runs(text)) {
     const buf = Buffer.from(run, 'base64');
     if (printable(buf)) out.push({ text: buf.toString('latin1'), encoding: 'base64' });
   }
@@ -84,20 +119,26 @@ function matches(text: string): Array<{ provider: string; secret: string }> {
   return found;
 }
 
-export function scanLine(text: string): Array<Omit<Hit, 'file' | 'line'>> {
+type LineHit = Omit<Hit, 'file' | 'line'>;
+
+function scanLineKeyed(text: string): Array<{ hit: LineHit; key: string }> {
   const seen = new Set<string>();
-  const out: Array<Omit<Hit, 'file' | 'line'>> = [];
+  const out: Array<{ hit: LineHit; key: string }> = [];
   const visit = (chunk: string, encoding: Encoding, depth: number) => {
     for (const { provider, secret } of matches(chunk)) {
-      const id = `${provider}\0${secret}`;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      out.push({ provider, encoding, masked: mask(secret) });
+      const key = createHash('sha256').update(`${provider}\0${secret}`).digest('hex');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ hit: { provider, encoding, masked: mask(secret) }, key });
     }
     if (depth < 2) for (const next of decoded(chunk)) visit(next.text, encoding === 'raw' ? next.encoding : encoding, depth + 1);
   };
   visit(text, 'raw', 0);
   return out;
+}
+
+export function scanLine(text: string): LineHit[] {
+  return scanLineKeyed(text).map(({ hit }) => hit);
 }
 
 function listFiles(root: string): string[] {
@@ -106,24 +147,31 @@ function listFiles(root: string): string[] {
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     const full = join(root, entry.name);
     if (entry.isDirectory()) out.push(...listFiles(full));
-    else if (entry.isFile() && entry.name.endsWith('.jsonl')) out.push(full);
+    else if (entry.name.endsWith('.jsonl') && (entry.isFile() || (entry.isSymbolicLink() && existsSync(full) && statSync(full).isFile()))) out.push(full);
   }
   return out.sort();
 }
 
 export async function scanPaths(roots: string[]): Promise<ScanResult> {
-  const result: ScanResult = { files: 0, lines: 0, hits: [] };
+  const missing = roots.filter((root) => !existsSync(root));
+  if (missing.length) throw new Error(`not found: ${missing.join(', ')}`);
+  const result: ScanResult = { files: 0, lines: 0, hits: [], distinct: 0 };
+  const keys = new Set<string>();
   for (const root of roots) {
     for (const file of listFiles(root)) {
       result.files++;
       let line = 0;
       for await (const text of createInterface({ input: createReadStream(file, 'utf8'), crlfDelay: Infinity })) {
         line++;
-        for (const hit of scanLine(text)) result.hits.push({ file, line, ...hit });
+        for (const { hit, key } of scanLineKeyed(text)) {
+          keys.add(key);
+          result.hits.push({ file, line, ...hit });
+        }
       }
       result.lines += line;
     }
   }
+  result.distinct = keys.size;
   return result;
 }
 
@@ -134,10 +182,10 @@ export function countByProvider(hits: Hit[]): Map<string, number> {
 }
 
 export function formatReport(result: ScanResult, opts: { summary?: boolean } = {}): string {
-  const lines = [`latchkey scan · ${result.files} files · ${result.lines} lines · ${result.hits.length} hits · nothing leaves this machine`];
+  const lines = [`latchkey scan · ${result.files} files · ${result.lines} lines · ${result.hits.length} hits (${result.distinct} distinct) · nothing leaves this machine`];
   if (!opts.summary) for (const h of result.hits) lines.push(`${h.file}:${h.line}  ${h.provider}  ${h.encoding}  ${h.masked}`);
   if (result.hits.length) {
-    lines.push('', 'per provider:');
+    lines.push('', 'per provider (hits):');
     for (const [provider, n] of countByProvider(result.hits)) lines.push(`  ${provider.padEnd(28)} ${n}`);
     lines.push('', 'Rotate every key listed (README, "Rotate a leaked key"), then move it behind latchkey.');
   }

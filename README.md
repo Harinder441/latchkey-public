@@ -37,10 +37,12 @@ You need Node 22, a Vercel account and a Postgres database (Supabase, Neon or yo
    npx vercel env add MASTER_KEY production
    npx vercel env add SESSION_SECRET production
    npx vercel env add ADMIN_SETUP_TOKEN production
-   npx vercel env add PUBLIC_URL production   # https://<your-project>.vercel.app, no trailing slash
+   npx vercel env add PUBLIC_URL production   # the production domain Vercel shows for the project, no trailing slash
    ```
    In the project settings, set the function region next to your database.
-4. **Deploy.** `npm run deploy` deploys committed `HEAD` (from a copy without `.git`).
+4. **Deploy.** `npm run deploy` deploys committed `HEAD` (from a copy without `.git`). Below, `<your-project>.vercel.app`
+   stands for your `PUBLIC_URL` host: use exactly that domain, since passkeys and the OAuth redirect are bound to it.
+   If the domain Vercel gives you differs from what you set, fix `PUBLIC_URL` and deploy again before step 5.
 5. **Register your passkey.** Open `https://<your-project>.vercel.app/admin/setup?token=<ADMIN_SETUP_TOKEN>` and press
    **Create passkey**. The token only works while no passkey exists. Add more devices later with **Add passkey**.
    Passkeys are bound to the `PUBLIC_URL` host: changing the domain means registering again.
@@ -112,9 +114,10 @@ npm run scan -- path/to/dir file.jsonl
 npm run scan -- --summary             # counts per provider only, no file names
 ```
 
-It decodes base64 and URL-encoded blobs, matches key shapes per provider (`src/scan.ts`, `PATTERNS`), skips
-documented examples and placeholders, and prints `file:line  provider  encoding  masked` (at most the first 4 and
-last 2 characters). Exit code 1 when anything is found.
+It decodes base64 (also wrapped at 76 columns) and URL-encoded blobs, matches key shapes per provider plus
+`*_API_KEY=` / `*_SECRET=` / `*_PASSWORD=`-style assignments (`src/scan.ts`, `PATTERNS`), skips documented examples,
+placeholders and `$VAR` references, and prints `file:line  provider  encoding  masked` (at most the first 4 and last 2
+characters) and how many distinct keys were found. Exit code 1 when anything is found, 2 when a path doesn't exist.
 
 ### Rotate a leaked key
 
@@ -141,7 +144,8 @@ set -a; . ./.env; set +a; npm run dev
 npm run check && npm test   # tsc + vitest (PGlite, no network)
 ```
 
-Tests use synthetic data only (made-up accounts, `.test` domains, key-shaped strings built at runtime).
+Tests use synthetic data only: made-up accounts, `.test` domains, and obviously fake key-shaped strings (the leak-scan
+tests build theirs at runtime).
 
 ## License
 
